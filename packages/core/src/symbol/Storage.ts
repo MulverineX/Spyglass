@@ -36,6 +36,7 @@ import {
 } from './Symbol.js'
 import { cloneMetadata } from './util/link.js'
 import {
+	activeUsages,
 	appendUsage,
 	getInternalMetadata,
 	hasDetachedUsages,
@@ -93,6 +94,16 @@ export class SymbolStorage {
 	#sharedOwner?: SymbolStorage
 	readonly #trimCandidates = new Set<string>()
 	readonly #usagesByContributor = new Map<string | undefined, UriSymbolCache>()
+	#declarationChangeCandidates = new Map<MutableGlobalSymbol, boolean>()
+	#declarationChangeScheduled = false
+	#declarationChangeDepth = 0
+
+	/**
+	 * Invoked lazily when a symbol transitions between declared and undeclared.
+	 * Changes in the same synchronous burst or while declaration changes are suspended are
+	 * coalesced into a single net transition.
+	 */
+	onSymbolDeclarationChange?: (this: void, symbol: GlobalSymbol) => void
 
 	constructor(
 		readonly global: GlobalSymbolTable = SymbolTable.create(),
@@ -113,6 +124,71 @@ export class SymbolStorage {
 			symbol = symbol.parentSymbol
 		}
 		return symbol.parentMap === this.global[symbol.category]
+	}
+
+	#hasRawDeclarations(symbol: MutableGlobalSymbol): boolean {
+		const usages = symbol.usages
+		return !!(usages.declaration?.length || usages.definition?.length
+			|| usages.implementation?.length)
+	}
+
+	#isDeclared(symbol: MutableGlobalSymbol): boolean {
+		const usages = activeUsages(symbol)
+		return !!(usages.declaration?.length || usages.definition?.length
+			|| usages.implementation?.length)
+	}
+
+	#beginDeclarationChange(symbol: MutableGlobalSymbol): boolean | undefined {
+		if (!this.onSymbolDeclarationChange) {
+			return undefined
+		}
+		const declaredBefore = this.#isDeclared(symbol)
+		if (!this.#declarationChangeCandidates.has(symbol)) {
+			this.#declarationChangeCandidates.set(symbol, declaredBefore)
+		}
+		return declaredBefore
+	}
+
+	#endDeclarationChange(symbol: MutableGlobalSymbol, declaredBefore: boolean | undefined): void {
+		if (declaredBefore === undefined || this.#isDeclared(symbol) === declaredBefore) {
+			return
+		}
+		if (this.#declarationChangeDepth !== 0 || this.#declarationChangeScheduled) {
+			return
+		}
+		this.#declarationChangeScheduled = true
+		void Promise.resolve().then(() => {
+			this.#declarationChangeScheduled = false
+			if (this.#declarationChangeDepth === 0) {
+				this.#flushDeclarationChanges()
+			}
+		})
+	}
+
+	#flushDeclarationChanges(): void {
+		const candidates = this.#declarationChangeCandidates
+		if (!candidates.size) {
+			return
+		}
+		this.#declarationChangeCandidates = new Map()
+		for (const [symbol, declaredBefore] of candidates) {
+			if (this.#isDeclared(symbol) !== declaredBefore) {
+				this.onSymbolDeclarationChange?.(symbol)
+			}
+		}
+	}
+
+	/** Suspend declaration change notifications during a compound edit such as rebinding a document. */
+	suspendDeclarationChanges(): void {
+		this.#declarationChangeDepth += 1
+	}
+
+	/** Resume declaration change notifications and flush pending changes when no suspension remains. */
+	resumeDeclarationChanges(): void {
+		this.#declarationChangeDepth -= 1
+		if (this.#declarationChangeDepth === 0) {
+			this.#flushDeclarationChanges()
+		}
 	}
 
 	/**
@@ -194,18 +270,27 @@ export class SymbolStorage {
 	}
 
 	#append(symbol: MutableGlobalSymbol, type: SymbolUsageType, location: SymbolLocation): void {
+		const declaredBefore = type === 'definition' || type === 'declaration'
+				|| type === 'implementation'
+			? this.#beginDeclarationChange(symbol)
+			: undefined
 		appendUsage(symbol.usages, type, location)
 		this.indexLocation(symbol, location)
 		if (resolutionCache.get(symbol)?.needsFallbackCheck(type, location)) {
 			resolutionCache.delete(symbol)
 		}
+		this.#endDeclarationChange(symbol, declaredBefore)
 	}
 
 	#invalidate(symbol: MutableGlobalSymbol, contributionsRemoved = false): void {
+		const declaredBefore = this.#hasRawDeclarations(symbol)
+			? this.#beginDeclarationChange(symbol)
+			: undefined
 		if (contributionsRemoved || hasDetachedUsages(symbol)) {
 			refreshDetachedUsages(symbol)
 		}
 		resolutionCache.delete(symbol)
+		this.#endDeclarationChange(symbol, declaredBefore)
 	}
 
 	clear(
@@ -257,6 +342,9 @@ export class SymbolStorage {
 		removedUsages?: Map<SymbolLocation, Symbol>,
 		count?: number,
 	): void {
+		const declaredBefore = this.#hasRawDeclarations(symbol)
+			? this.#beginDeclarationChange(symbol)
+			: undefined
 		const removedLocations = removeUsages(symbol, predicate, removedUsages, count)
 		if (!removedLocations.length) {
 			return
@@ -288,6 +376,7 @@ export class SymbolStorage {
 		}
 		this.#trimCandidates.add(SymbolPath.toString(symbol))
 		this.#invalidate(symbol)
+		this.#endDeclarationChange(symbol, declaredBefore)
 	}
 
 	/**

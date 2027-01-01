@@ -79,6 +79,7 @@ const testLanguageInitializer: ProjectInitializer = ({ meta }) => {
 interface SetupResult {
 	errors: Map<string, readonly PosRangeLanguageError[]>
 	project: Project
+	watcher: TestFileWatcher
 }
 
 async function setup(
@@ -105,12 +106,13 @@ async function setup(
 		errors.set(uri, documentErrors)
 	})
 
+	const watcher = new TestFileWatcher(externals, [ProjectRoot])
 	await project.init()
 	await project.ready({
-		projectRootsWatcher: new TestFileWatcher(externals, [ProjectRoot]),
+		projectRootsWatcher: watcher,
 	})
 
-	return { errors, project }
+	return { errors, project, watcher }
 }
 
 describe('Project', () => {
@@ -349,6 +351,238 @@ describe('Project', () => {
 			await project.ensureClientManagedChecked(projectFile)
 			assert.equal(errors.get(projectFile)?.length, 1)
 			assert.ok(errors.get(projectFile)?.[0].message.includes('undeclaredSymbol'))
+		} finally {
+			await project.close()
+		}
+	})
+	it('rechecks client-managed documents when referenced symbols change', async () => {
+		const referenceUri = `${ProjectRoot}reference.spyglasstest`
+		const declarationUri = `${ProjectRoot}missing.spyglasstest`
+		const { errors, project, watcher } = await setup({
+			'/root/reference.spyglasstest': 'demo:missing',
+		}, [({ meta }) => {
+			meta.registerLanguage('spyglasstest', {
+				extensions: ['.spyglasstest'],
+				parser: resourceLocation({ category: 'function', usageType: 'reference' }),
+			})
+			meta.registerUriBinder((uris, ctx) => {
+				for (const uri of uris) {
+					if (uri === declarationUri) {
+						ctx.symbols.query(uri, 'function', 'demo:missing').enter({
+							usage: { type: 'definition', fromFile: true },
+						})
+					}
+				}
+			})
+		}])
+		try {
+			await project.onDidOpen(referenceUri, 'spyglasstest', 0, 'demo:missing')
+			const first = await project.ensureClientManagedChecked(referenceUri)
+			assert.ok(first)
+			assert.equal(errors.get(referenceUri)?.length, 1)
+			assert.ok(errors.get(referenceUri)?.[0].message.includes('undeclaredSymbol'))
+			const undeclared = project.symbolStorage.lookup('function', ['demo:missing']).symbol
+			assert.ok(undeclared?.usages.reference?.some(l => l.uri === referenceUri))
+
+			const cleared = new Promise<void>((resolve) => {
+				project.on('documentErrored', ({ errors, uri }) => {
+					if (uri === referenceUri && errors.length === 0) {
+						resolve()
+					}
+				})
+			})
+			await fileUtil.writeFile(project.externals, declarationUri, 'demo:missing')
+			watcher.emit('add', declarationUri)
+			await cleared
+
+			const second = project.getClientManaged(referenceUri)
+			assert.ok(second)
+			assert.notEqual(second.node, first.node)
+			assert.deepEqual(errors.get(referenceUri), [])
+
+			const restored = new Promise<void>((resolve) => {
+				project.on('documentErrored', ({ errors, uri }) => {
+					if (uri === referenceUri && errors.length === 1) {
+						resolve()
+					}
+				})
+			})
+			await fileUtil.unlink(project.externals, declarationUri)
+			watcher.emit('unlink', declarationUri)
+			await restored
+
+			const third = project.getClientManaged(referenceUri)
+			assert.ok(third)
+			assert.notEqual(third.node, second.node)
+			assert.equal(errors.get(referenceUri)?.length, 1)
+			assert.ok(errors.get(referenceUri)?.[0].message.includes('undeclaredSymbol'))
+		} finally {
+			await project.close()
+		}
+	})
+	it('rechecks referencing documents when a declaration changes in an open document', async () => {
+		const referenceUri = `${ProjectRoot}reference.spyglasstest`
+		const declarationUri = `${ProjectRoot}declaration.spyglasstest2`
+		const { errors, project } = await setup({
+			'/root/reference.spyglasstest': 'demo:missing',
+		}, [({ meta }) => {
+			meta.registerLanguage('spyglasstest', {
+				extensions: ['.spyglasstest'],
+				parser: resourceLocation({ category: 'function', usageType: 'reference' }),
+			})
+			meta.registerLanguage('spyglasstest2', {
+				extensions: ['.spyglasstest2'],
+				parser: literal('declare', 'remove'),
+			})
+			meta.registerBinder<LiteralNode>('literal', (node, ctx) => {
+				if (node.value === 'declare') {
+					ctx.symbols.query({ doc: ctx.doc, node }, 'function', 'demo:missing').enter({
+						contribution: {},
+						usage: { type: 'definition', node },
+					})
+				}
+			})
+		}])
+		try {
+			await project.onDidOpen(referenceUri, 'spyglasstest', 0, 'demo:missing')
+			const first = await project.ensureClientManagedChecked(referenceUri)
+			assert.ok(first)
+			assert.equal(errors.get(referenceUri)?.length, 1)
+
+			await project.onDidOpen(declarationUri, 'spyglasstest2', 0, 'remove')
+			await project.ensureClientManagedChecked(declarationUri)
+			assert.equal(errors.get(referenceUri)?.length, 1)
+
+			const cleared = new Promise<void>((resolve) => {
+				project.on('documentErrored', ({ errors, uri }) => {
+					if (uri === referenceUri && errors.length === 0) {
+						resolve()
+					}
+				})
+			})
+			await project.onDidChange(declarationUri, [{ text: 'declare' }], 1)
+			await cleared
+			assert.deepEqual(errors.get(referenceUri), [])
+			const second = project.getClientManaged(referenceUri)
+			assert.ok(second)
+			assert.notEqual(second.node, first.node)
+
+			const restored = new Promise<void>((resolve) => {
+				project.on('documentErrored', ({ errors, uri }) => {
+					if (uri === referenceUri && errors.length === 1) {
+						resolve()
+					}
+				})
+			})
+			await project.onDidChange(declarationUri, [{ text: 'remove' }], 2)
+			await restored
+			assert.equal(errors.get(referenceUri)?.length, 1)
+			const third = project.getClientManaged(referenceUri)
+			assert.ok(third)
+			assert.notEqual(third.node, second.node)
+		} finally {
+			await project.close()
+		}
+	})
+	it('does not recheck client-managed documents when unrelated symbol categories change', async () => {
+		const referenceUri = `${ProjectRoot}reference.spyglasstest`
+		const unrelatedUri = `${ProjectRoot}unrelated.spyglasstest2`
+		const { errors, project, watcher } = await setup({
+			'/root/reference.spyglasstest': 'demo:missing',
+		}, [({ meta }) => {
+			meta.registerLanguage('spyglasstest', {
+				extensions: ['.spyglasstest'],
+				parser: resourceLocation({ category: 'function', usageType: 'reference' }),
+			})
+			meta.registerLanguage('spyglasstest2', {
+				extensions: ['.spyglasstest2'],
+				parser: literal('foo'),
+			})
+			meta.registerBinder<LiteralNode>('literal', (node, ctx) => {
+				ctx.symbols.query({ doc: ctx.doc, node }, 'objective', 'demo:unrelated').enter({
+					contribution: {},
+					usage: { type: 'definition', node },
+				})
+			})
+		}])
+		try {
+			await project.onDidOpen(referenceUri, 'spyglasstest', 0, 'demo:missing')
+			const first = await project.ensureClientManagedChecked(referenceUri)
+			assert.ok(first)
+
+			const created = new Promise<void>((resolve) => {
+				project.on('documentUpdated', ({ doc }) => {
+					if (doc.uri === unrelatedUri) {
+						resolve()
+					}
+				})
+			})
+			await fileUtil.writeFile(project.externals, unrelatedUri, 'foo')
+			watcher.emit('add', unrelatedUri)
+			await created
+			await new Promise((resolve) => setTimeout(resolve, 20))
+
+			assert.equal(project.getClientManaged(referenceUri)?.node, first.node)
+			assert.equal(errors.get(referenceUri)?.length, 1)
+		} finally {
+			await project.close()
+		}
+	})
+	it('rechecks client-managed documents after resetting the project cache', async () => {
+		const referenceUri = `${ProjectRoot}reference.spyglasstest`
+		const declarationUri = `${ProjectRoot}missing.spyglasstest`
+		const { errors, project, watcher } = await setup({
+			'/root/reference.spyglasstest': 'demo:missing',
+		}, [({ meta }) => {
+			meta.registerLanguage('spyglasstest', {
+				extensions: ['.spyglasstest'],
+				parser: resourceLocation({ category: 'function', usageType: 'reference' }),
+			})
+			meta.registerUriBinder((uris, ctx) => {
+				for (const uri of uris) {
+					if (uri === declarationUri) {
+						ctx.symbols.query(uri, 'function', 'demo:missing').enter({
+							usage: { type: 'definition', fromFile: true },
+						})
+					}
+				}
+			})
+		}])
+		try {
+			await project.onDidOpen(referenceUri, 'spyglasstest', 0, 'demo:missing')
+			const first = await project.ensureClientManagedChecked(referenceUri)
+			assert.ok(first)
+			const firstNode = first.node
+			assert.equal(errors.get(referenceUri)?.length, 1)
+
+			await project.resetCache()
+			const afterReset = project.getClientManaged(referenceUri)
+			assert.ok(afterReset)
+			assert.notEqual(afterReset.node, firstNode)
+
+			const cleared = new Promise<void>((resolve) => {
+				project.on('documentErrored', ({ errors, uri }) => {
+					if (uri === referenceUri && errors.length === 0) {
+						resolve()
+					}
+				})
+			})
+			await fileUtil.writeFile(project.externals, declarationUri, 'demo:missing')
+			watcher.emit('add', declarationUri)
+			await cleared
+			assert.deepEqual(errors.get(referenceUri), [])
+
+			const restored = new Promise<void>((resolve) => {
+				project.on('documentErrored', ({ errors, uri }) => {
+					if (uri === referenceUri && errors.length === 1) {
+						resolve()
+					}
+				})
+			})
+			await fileUtil.unlink(project.externals, declarationUri)
+			watcher.emit('unlink', declarationUri)
+			await restored
+			assert.equal(errors.get(referenceUri)?.length, 1)
 		} finally {
 			await project.close()
 		}

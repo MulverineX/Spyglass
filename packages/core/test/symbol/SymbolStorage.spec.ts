@@ -148,3 +148,31 @@ describe('SymbolStorage ownership', () => {
 		t.assert.equal(first.symbols.query(doc, 'test', 'accepted').symbolView, undefined)
 	})
 })
+
+describe('SymbolStorage declaration changes', () => {
+	it('notifies net declared transitions only', async t => {
+		const storage = new SymbolStorage()
+		const changes: string[] = []
+		storage.onSymbolDeclarationChange = symbol => changes.push(symbol.identifier)
+
+		storage.enter('test', ['used'], { usage: { type: 'reference' } }, 'file:///a')
+		await Promise.resolve()
+		t.assert.deepEqual(changes, [])
+
+		storage.enter('test', ['used'], { usage: { type: 'definition' } }, 'file:///b')
+		await Promise.resolve()
+		t.assert.deepEqual(changes, ['used'])
+
+		// Clearing and re-adding the same declaration within one suspended edit is a no-op.
+		storage.suspendDeclarationChanges()
+		storage.clear({ uri: 'file:///b' })
+		storage.enter('test', ['used'], { usage: { type: 'definition' } }, 'file:///b')
+		storage.resumeDeclarationChanges()
+		await Promise.resolve()
+		t.assert.deepEqual(changes, ['used'])
+
+		storage.clear({ uri: 'file:///b' })
+		await Promise.resolve()
+		t.assert.deepEqual(changes, ['used', 'used'])
+	})
+})

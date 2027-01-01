@@ -18,10 +18,12 @@ import { traversePreOrder } from '../processor/index.js'
 import type { PosRangeLanguageError } from '../source/index.js'
 import { LanguageError, Range, Source } from '../source/index.js'
 import {
+	type GlobalSymbol,
 	type GlobalSymbolTable,
 	LocalSymbol,
 	SymbolService,
 	SymbolStorage,
+	SymbolUtil,
 } from '../symbol/index.js'
 import { CacheService } from './CacheService.js'
 import type { Config, PartialConfig } from './Config.js'
@@ -836,6 +838,7 @@ export class Project extends EventDispatcher<{
 		if (node.binderErrors) {
 			return
 		}
+		storage.suspendDeclarationChanges()
 		try {
 			if (mode === 'normal') {
 				this.#bindingInProgressUris.add(doc.uri)
@@ -869,6 +872,7 @@ export class Project extends EventDispatcher<{
 			if (mode === 'normal') {
 				this.#bindingInProgressUris.delete(doc.uri)
 			}
+			storage.resumeDeclarationChanges()
 		}
 	}
 
@@ -881,12 +885,14 @@ export class Project extends EventDispatcher<{
 		if (node.checkerErrors || this.dependencyManager.isIgnored(doc.uri)) {
 			return
 		}
+		const storage = viewStorage ?? this.symbolStorage
+		storage.suspendDeclarationChanges()
 		try {
 			const checker = this.meta.getChecker(node.type)
 			const ctx = CheckerContext.create(this, {
 				doc,
 				isDependency: this.isFromDependency(doc.uri),
-				...(viewStorage ? { symbols: new SymbolService(viewStorage) } : {}),
+				symbols: new SymbolService(storage),
 			})
 			if (viewStorage) {
 				ctx.ensureBindingStarted = async () => {}
@@ -899,6 +905,8 @@ export class Project extends EventDispatcher<{
 			})
 		} catch (e) {
 			this.logger.error(`[Project] [check] Failed for ${doc.uri} # ${doc.version}`, e)
+		} finally {
+			storage.resumeDeclarationChanges()
 		}
 	}
 
@@ -1284,11 +1292,45 @@ export class Project extends EventDispatcher<{
 
 	private createSymbolStorage(table?: GlobalSymbolTable): SymbolStorage {
 		let context: ContextBase | undefined
-		return new SymbolStorage(table, uri => {
+		const storage = new SymbolStorage(table, uri => {
 			if (!context || context.roots !== this.roots || context.project !== this.ctx) {
 				context = ContextBase.create(this)
 			}
 			return this.meta.resolveResourceLocation?.(uri, context)
 		})
+		storage.onSymbolDeclarationChange = symbol => this.#onSymbolDeclarationChange(symbol)
+		return storage
+	}
+
+	#onSymbolDeclarationChange(symbol: GlobalSymbol): void {
+		if (!this.#isReady) {
+			return
+		}
+		const uris = new Set<string>()
+		for (const location of SymbolUtil.getActiveUsages(symbol).reference ?? []) {
+			uris.add(location.uri)
+		}
+		for (const uri of uris) {
+			if (this.#clientManagedDocAndNodes.has(uri)) {
+				void this.#reanalyzeClientManagedDocument(uri)
+			}
+		}
+	}
+
+	async #reanalyzeClientManagedDocument(uri: string): Promise<void> {
+		const result = this.#clientManagedDocAndNodes.get(uri)
+		if (!result) {
+			return
+		}
+		try {
+			const updated = { doc: result.doc, node: this.parse(result.doc) }
+			this.#clientManagedDocAndNodes.set(uri, updated)
+			await this.bindAndCheck(updated.doc, updated.node)
+			if (this.#clientManagedDocAndNodes.get(uri) === updated) {
+				this.emit('documentUpdated', { ...updated, isView: !this.isProjectFile(uri) })
+			}
+		} catch (e) {
+			this.logger.error(`[Project] [reanalyze] Failed for ${uri}`, e)
+		}
 	}
 }
